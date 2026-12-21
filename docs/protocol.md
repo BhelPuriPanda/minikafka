@@ -1,0 +1,23 @@
+# MiniKafka wire protocol
+
+All integers are big-endian. TCP is a byte stream with no message boundaries,
+so every message is wrapped in a frame.
+
+## Frame
+
+    +-----------+---------+------------+-----------------+
+    | len  u32  | api u8  | corrID u32 | payload         |
+    +-----------+---------+------------+-----------------+
+      4 bytes     1 byte     4 bytes      len - 5 bytes
+
+- `len` counts the bytes AFTER the len field: api (1) + corrID (4) + payload.
+- Minimum legal `len` is 5 (empty payload). Maximum is `MaxFrameSize` (16 MiB).
+- `api` says which request this is (Produce, Fetch, ...). A response echoes the request's api.
+- `corrID` is picked by the client and echoed back so it can match responses to requests.
+
+## Worked example
+
+Frame with api=2, corrID=0x01020304, payload=AA BB:
+
+    00 00 00 07  02  01 02 03 04  AA BB
+    ^len=7       ^api ^corrID      ^payload
