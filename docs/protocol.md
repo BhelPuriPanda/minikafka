@@ -21,3 +21,9 @@ Frame with api=2, corrID=0x01020304, payload=AA BB:
 
     00 00 00 07  02  01 02 03 04  AA BB
     ^len=7       ^api ^corrID      ^payload
+
+    ProduceRequest : topic str | partition i32 | count u32 | count x ( key bytes | value bytes )
+    ProduceResponse: err u16   | partition i32 | baseOffset u64
+
+    str   = u16 length + bytes
+    bytes = u32 length + bytes
