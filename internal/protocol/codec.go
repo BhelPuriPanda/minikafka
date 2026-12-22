@@ -71,6 +71,8 @@ func (d *dec) u64() uint64 {
 
 func (d *dec) i32() int32 { return int32(d.u32()) }
 
+func (d *dec) i64() int64 { return int64(d.u64()) }
+
 // str reads [len u16][bytes].
 func (d *dec) str() string { return string(d.take(int(d.u16()))) }
 

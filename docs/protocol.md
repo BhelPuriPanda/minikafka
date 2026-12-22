@@ -27,3 +27,6 @@ Frame with api=2, corrID=0x01020304, payload=AA BB:
 
     str   = u16 length + bytes
     bytes = u32 length + bytes
+
+    FetchRequest : topic str | partition i32 | offset u64 | maxBytes u32
+    FetchResponse: err u16 | highWatermark u64 | count u32 | count x ( offset u64 | timestamp i64 | key bytes | value bytes )

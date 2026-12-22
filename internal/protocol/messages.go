@@ -72,3 +72,79 @@ func DecodeProduceResponse(p []byte) (ProduceResponse, error) {
 	}
 	return m, d.err
 }
+
+// ---- Fetch ----
+
+type FetchRequest struct {
+	Topic     string
+	Partition int32
+	Offset    uint64
+	MaxBytes  uint32
+}
+
+func (m FetchRequest) Encode() []byte {
+	var b []byte
+	b = putStr(b, m.Topic)
+	b = binary.BigEndian.AppendUint32(b, uint32(m.Partition))
+	b = binary.BigEndian.AppendUint64(b, m.Offset)
+	b = binary.BigEndian.AppendUint32(b, m.MaxBytes)
+	return b
+}
+
+func DecodeFetchRequest(p []byte) (FetchRequest, error) {
+	d := dec{b: p}
+	m := FetchRequest{
+		Topic:     d.str(),
+		Partition: d.i32(),
+		Offset:    d.u64(),
+		MaxBytes:  d.u32(),
+	}
+	return m, d.err
+}
+
+type FetchedRecord struct {
+	Offset    uint64
+	Timestamp int64 // unix milliseconds, set by the broker
+	Key       []byte
+	Value     []byte
+}
+
+// HighWatermark = the offset the NEXT produced record will get.
+// Consumer lag later = HighWatermark - consumer's offset.
+type FetchResponse struct {
+	Err           uint16
+	HighWatermark uint64
+	Records       []FetchedRecord
+}
+
+func (m FetchResponse) Encode() []byte {
+	var b []byte
+	b = binary.BigEndian.AppendUint16(b, m.Err)                  // F1: the error code
+	b = binary.BigEndian.AppendUint64(b, m.HighWatermark)        // F2: the high watermark
+	b = binary.BigEndian.AppendUint32(b, uint32(len(m.Records))) // F3: number of records, as uint32
+	for _, r := range m.Records {
+		b = binary.BigEndian.AppendUint64(b, r.Offset)            // F4: the record's offset
+		b = binary.BigEndian.AppendUint64(b, uint64(r.Timestamp)) // F5: the timestamp (an int64, so convert to uint64)
+		b = putBytes(b, r.Key)                                    // F6: key
+		b = putBytes(b, r.Value)                                  // F7: value
+	}
+	return b
+}
+
+func DecodeFetchResponse(p []byte) (FetchResponse, error) {
+	d := dec{b: p}
+	m := FetchResponse{
+		Err:           d.u16(), // F8: u16
+		HighWatermark: d.u64(), // F9: u64
+	}
+	n := d.u32() // F10: the count (u32)
+	for i := uint32(0); i < n && d.err == nil; i++ {
+		m.Records = append(m.Records, FetchedRecord{
+			Offset:    d.u64(),   // F11: u64
+			Timestamp: d.i64(),   // F12: the int64 reader you just added
+			Key:       d.bytes(), // F13: bytes
+			Value:     d.bytes(), // F14: bytes
+		})
+	}
+	return m, d.err
+}
