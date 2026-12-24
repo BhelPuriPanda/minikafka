@@ -9,15 +9,18 @@ import (
 )
 
 type Server struct {
-	ln   net.Listener
-	wg   sync.WaitGroup // counts live connection goroutines, so Close can wait for them
-	mu   sync.Mutex     // protects the logs map
-	logs map[string]*memLog
+	ln            net.Listener
+	wg            sync.WaitGroup
+	numPartitions int
+	mu            sync.Mutex // protects topics
+	topics        map[string]*topic
 }
 
-func NewServer() *Server { return &Server{logs: map[string]*memLog{}} }
+// NewServer: every new topic gets numPartitions partitions.
+func NewServer(numPartitions int) *Server {
+	return &Server{numPartitions: numPartitions, topics: map[string]*topic{}}
+}
 
-// Listen binds the address and returns the real one (use "127.0.0.1:0" in tests to get a free port).
 func (s *Server) Listen(addr string) (string, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -27,63 +30,62 @@ func (s *Server) Listen(addr string) (string, error) {
 	return ln.Addr().String(), nil
 }
 
-// getLog finds a topic's log, optionally creating it. A Go map is NOT safe for
-// concurrent use, so every access goes through s.mu.
-func (s *Server) getLog(name string, create bool) *memLog {
+func (s *Server) getTopic(name string, create bool) *topic {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	l := s.logs[name]
-	if l == nil && create {
-		l = &memLog{}
-		s.logs[name] = l
+	t := s.topics[name]
+	if t == nil && create {
+		t = newTopic(s.numPartitions)
+		s.topics[name] = t
 	}
-	return l
+	return t
 }
 
 func (s *Server) Serve() error {
 	for {
-		c, err := s.ln.Accept() // S1: wait for the next client connection
+		c, err := s.ln.Accept()
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) { // Close() was called: normal shutdown
+			if errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 			return err
 		}
 		s.wg.Add(1)
-		go func() { // S2: run this in its own goroutine (one per connection)
+		go func() {
 			defer s.wg.Done()
 			s.handleConn(c)
 		}()
 	}
 }
 
+// Close stops accepting, waits for connections to finish, then stops every partition writer.
 func (s *Server) Close() {
 	s.ln.Close()
 	s.wg.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range s.topics {
+		t.stop()
+	}
 }
 
-// handleConn serves one client: read a request, answer it, repeat until the client leaves.
 func (s *Server) handleConn(c net.Conn) {
 	defer c.Close()
 	for {
-		f, err := protocol.ReadFrame(c) // S3: read one frame from the connection
+		f, err := protocol.ReadFrame(c)
 		if err != nil {
-			return // client closed, or sent garbage: either way this connection is done
+			return
 		}
 		resp, ok := s.dispatch(f)
 		if !ok {
-			return // unknown api: drop the connection
+			return
 		}
-		// S4: send the response frame. It must echo the request's api and corrID.
-		err = protocol.WriteFrame(c, protocol.Frame{API: f.API, CorrID: f.CorrID, Payload: resp}) // S4 function, S5, S6
-		if err != nil {
+		if err := protocol.WriteFrame(c, protocol.Frame{API: f.API, CorrID: f.CorrID, Payload: resp}); err != nil {
 			return
 		}
 	}
 }
 
-// dispatch turns one request frame into one response payload.
-// The bool is false if the api number is unknown.
 func (s *Server) dispatch(f protocol.Frame) ([]byte, bool) {
 	switch f.API {
 
@@ -92,25 +94,39 @@ func (s *Server) dispatch(f protocol.Frame) ([]byte, bool) {
 		if err != nil {
 			return protocol.ProduceResponse{Err: protocol.ErrCorruptRequest}.Encode(), true
 		}
-		l := s.getLog(req.Topic, true)                                                                        // S7: producing to a new topic should create it: true or false?
-		base := l.append(req.Records)                                                                         // S8: the memLog method that stores records
-		return protocol.ProduceResponse{Err: protocol.ErrNone, Partition: 0, BaseOffset: base}.Encode(), true // S9
+		t := s.getTopic(req.Topic, true)
+
+		idx := req.Partition
+		if idx == protocol.AutoPartition { // V1: is the client asking us to choose? which comparison?
+			var key []byte
+			if len(req.Records) > 0 {
+				key = req.Records[0].Key
+			}
+			idx = int32(t.pick(key)) // V2: the topic method that chooses a partition
+		}
+		if idx < 0 || int(idx) >= len(t.parts) { // V3: which comparison means "too big to be valid"?
+			return protocol.ProduceResponse{Err: protocol.ErrUnknownPartition}.Encode(), true
+		}
+		base := t.parts[idx].append(req.Records) // V4: the partition method that stores records
+		return protocol.ProduceResponse{Err: protocol.ErrNone, Partition: idx, BaseOffset: base}.Encode(), true
 
 	case protocol.APIFetch:
 		req, err := protocol.DecodeFetchRequest(f.Payload)
 		if err != nil {
 			return protocol.FetchResponse{Err: protocol.ErrCorruptRequest}.Encode(), true
 		}
-		l := s.getLog(req.Topic, false) // S10: fetching must NOT create a topic: true or false?
-		if l == nil {
+		t := s.getTopic(req.Topic, false)
+		if t == nil {
 			return protocol.FetchResponse{Err: protocol.ErrUnknownTopic}.Encode(), true
 		}
-		recs, hw, ok := l.read(req.Offset, req.MaxBytes) // S11: the memLog method that reads
+		if req.Partition < 0 || int(req.Partition) >= len(t.parts) { // V5: which comparison means "negative"?
+			return protocol.FetchResponse{Err: protocol.ErrUnknownPartition}.Encode(), true
+		}
+		recs, hw, ok := t.parts[req.Partition].log.read(req.Offset, req.MaxBytes) // V6: the memLog read method
 		if !ok {
 			return protocol.FetchResponse{Err: protocol.ErrOffsetOutOfRange, HighWatermark: hw}.Encode(), true
 		}
-		return protocol.FetchResponse{Err: protocol.ErrNone, HighWatermark: hw, Records: recs}.Encode(), true // S12
+		return protocol.FetchResponse{Err: protocol.ErrNone, HighWatermark: hw, Records: recs}.Encode(), true
 	}
-
 	return nil, false
 }

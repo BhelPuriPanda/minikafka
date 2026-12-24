@@ -10,6 +10,7 @@ const (
 const (
 	ErrNone             uint16 = 0
 	ErrUnknownTopic     uint16 = 1
+	ErrUnknownPartition uint16 = 2
 	ErrOffsetOutOfRange uint16 = 3
 	ErrCorruptRequest   uint16 = 4
 )

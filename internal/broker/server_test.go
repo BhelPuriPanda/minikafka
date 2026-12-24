@@ -13,8 +13,8 @@ import (
 
 func startServer(t *testing.T) string {
 	t.Helper()
-	s := NewServer()
-	addr, err := s.Listen("127.0.0.1:0") // port 0 = OS picks a free port
+	s := NewServer(3) // every topic has 3 partitions in these tests
+	addr, err := s.Listen("127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,13 +48,19 @@ func rpc(t *testing.T, c net.Conn, api uint8, id uint32, payload []byte) []byte 
 	return f.Payload
 }
 
-func produce(t *testing.T, c net.Conn, id uint32, topic string, vals ...string) protocol.ProduceResponse {
+// produceTo sends one batch (no keys) to an explicit partition.
+func produceTo(t *testing.T, c net.Conn, id uint32, topic string, part int32, vals ...string) protocol.ProduceResponse {
 	t.Helper()
 	var rs []protocol.Record
 	for _, v := range vals {
 		rs = append(rs, protocol.Record{Value: []byte(v)})
 	}
-	p := rpc(t, c, protocol.APIProduce, id, protocol.ProduceRequest{Topic: topic, Partition: protocol.AutoPartition, Records: rs}.Encode())
+	return produceRecs(t, c, id, topic, part, rs)
+}
+
+func produceRecs(t *testing.T, c net.Conn, id uint32, topic string, part int32, rs []protocol.Record) protocol.ProduceResponse {
+	t.Helper()
+	p := rpc(t, c, protocol.APIProduce, id, protocol.ProduceRequest{Topic: topic, Partition: part, Records: rs}.Encode())
 	r, err := protocol.DecodeProduceResponse(p)
 	if err != nil {
 		t.Fatal(err)
@@ -62,9 +68,9 @@ func produce(t *testing.T, c net.Conn, id uint32, topic string, vals ...string) 
 	return r
 }
 
-func fetch(t *testing.T, c net.Conn, id uint32, topic string, offset uint64) protocol.FetchResponse {
+func fetchFrom(t *testing.T, c net.Conn, id uint32, topic string, part int32, offset uint64) protocol.FetchResponse {
 	t.Helper()
-	p := rpc(t, c, protocol.APIFetch, id, protocol.FetchRequest{Topic: topic, Offset: offset, MaxBytes: 1 << 20}.Encode())
+	p := rpc(t, c, protocol.APIFetch, id, protocol.FetchRequest{Topic: topic, Partition: part, Offset: offset, MaxBytes: 1 << 20}.Encode())
 	r, err := protocol.DecodeFetchResponse(p)
 	if err != nil {
 		t.Fatal(err)
@@ -75,14 +81,13 @@ func fetch(t *testing.T, c net.Conn, id uint32, topic string, offset uint64) pro
 func TestProduceThenFetch(t *testing.T) {
 	c := dial(t, startServer(t))
 
-	if r := produce(t, c, 1, "orders", "one", "two"); r.Err != 0 || r.BaseOffset != 0 {
+	if r := produceTo(t, c, 1, "orders", 0, "one", "two"); r.Err != 0 || r.BaseOffset != 0 || r.Partition != 0 {
 		t.Fatalf("%+v", r)
 	}
-	if r := produce(t, c, 2, "orders", "three"); r.BaseOffset != 2 {
+	if r := produceTo(t, c, 2, "orders", 0, "three"); r.BaseOffset != 2 {
 		t.Fatalf("second batch base offset = %d, want 2", r.BaseOffset)
 	}
-
-	f := fetch(t, c, 3, "orders", 1) // replay from the middle
+	f := fetchFrom(t, c, 3, "orders", 0, 1)
 	if f.Err != 0 || f.HighWatermark != 3 || len(f.Records) != 2 {
 		t.Fatalf("%+v", f)
 	}
@@ -91,25 +96,96 @@ func TestProduceThenFetch(t *testing.T) {
 	}
 }
 
+func TestPartitionsHaveIndependentOffsets(t *testing.T) {
+	c := dial(t, startServer(t))
+	for p := int32(0); p < 3; p++ {
+		if r := produceTo(t, c, uint32(p), "t", p, "a", "b"); r.BaseOffset != 0 || r.Partition != p {
+			t.Fatalf("partition %d: %+v (each partition starts at offset 0)", p, r)
+		}
+	}
+	// data written to partition 1 is not visible in partition 2
+	produceTo(t, c, 10, "t", 1, "only-in-1")
+	if f := fetchFrom(t, c, 11, "t", 2, 0); f.HighWatermark != 2 {
+		t.Fatalf("partition 2 hw = %d, want 2", f.HighWatermark)
+	}
+}
+
 func TestFetchEdgeCases(t *testing.T) {
 	c := dial(t, startServer(t))
-	produce(t, c, 1, "t", "a", "b")
+	produceTo(t, c, 1, "t", 0, "a", "b")
 
-	if f := fetch(t, c, 2, "t", 2); f.Err != 0 || len(f.Records) != 0 {
+	if f := fetchFrom(t, c, 2, "t", 0, 2); f.Err != 0 || len(f.Records) != 0 {
 		t.Fatalf("caught-up fetch: %+v", f)
 	}
-	if f := fetch(t, c, 3, "t", 99); f.Err != protocol.ErrOffsetOutOfRange {
+	if f := fetchFrom(t, c, 3, "t", 0, 99); f.Err != protocol.ErrOffsetOutOfRange {
 		t.Fatalf("offset past end: %+v", f)
 	}
-	if f := fetch(t, c, 4, "nope", 0); f.Err != protocol.ErrUnknownTopic {
+	if f := fetchFrom(t, c, 4, "nope", 0, 0); f.Err != protocol.ErrUnknownTopic {
 		t.Fatalf("unknown topic: %+v", f)
+	}
+	if f := fetchFrom(t, c, 5, "t", 3, 0); f.Err != protocol.ErrUnknownPartition {
+		t.Fatalf("partition 3 of 3: %+v", f)
+	}
+	if f := fetchFrom(t, c, 6, "t", -1, 0); f.Err != protocol.ErrUnknownPartition {
+		t.Fatalf("partition -1 on fetch: %+v", f)
+	}
+}
+
+func TestProduceToBadPartition(t *testing.T) {
+	c := dial(t, startServer(t))
+	for _, p := range []int32{3, 100, -2} {
+		if r := produceTo(t, c, 1, "t", p, "x"); r.Err != protocol.ErrUnknownPartition {
+			t.Fatalf("partition %d: %+v", p, r)
+		}
+	}
+}
+
+func TestSameKeyGoesToSamePartition(t *testing.T) {
+	c := dial(t, startServer(t))
+	first := int32(-100)
+	for i := 0; i < 10; i++ {
+		r := produceRecs(t, c, uint32(i), "t", protocol.AutoPartition,
+			[]protocol.Record{{Key: []byte("user-42"), Value: []byte(fmt.Sprint(i))}})
+		if r.Err != 0 {
+			t.Fatalf("%+v", r)
+		}
+		if i == 0 {
+			first = r.Partition
+		}
+		if r.Partition != first || r.BaseOffset != uint64(i) {
+			t.Fatalf("send %d: partition %d (want %d), offset %d (want %d)", i, r.Partition, first, r.BaseOffset, i)
+		}
+	}
+}
+
+func TestDifferentKeysSpreadAcrossPartitions(t *testing.T) {
+	c := dial(t, startServer(t))
+	seen := map[int32]bool{}
+	for i := 0; i < 60; i++ {
+		r := produceRecs(t, c, uint32(i), "t", protocol.AutoPartition,
+			[]protocol.Record{{Key: []byte(fmt.Sprintf("user-%d", i)), Value: []byte("x")}})
+		seen[r.Partition] = true
+	}
+	if len(seen) != 3 {
+		t.Fatalf("60 different keys used only partitions %v", seen)
+	}
+}
+
+func TestNoKeyIsRoundRobin(t *testing.T) {
+	c := dial(t, startServer(t))
+	want := []int32{0, 1, 2, 0, 1, 2}
+	for i, w := range want {
+		r := produceRecs(t, c, uint32(i), "t", protocol.AutoPartition, []protocol.Record{{Value: []byte("x")}})
+		if r.Partition != w {
+			t.Fatalf("send %d went to partition %d, want %d", i, r.Partition, w)
+		}
 	}
 }
 
 func TestTopicsAreIndependent(t *testing.T) {
 	c := dial(t, startServer(t))
-	produce(t, c, 1, "a", "x")
-	if r := produce(t, c, 2, "b", "y"); r.BaseOffset != 0 {
+	produceTo(t, c, 1, "a", 0, "x")
+	if r := produceTo(t, c, 2, "b", 0, "y"); r.BaseOffset != 0 {
 		t.Fatalf("topic b should start at offset 0, got %d", r.BaseOffset)
 	}
 }
@@ -117,21 +193,20 @@ func TestTopicsAreIndependent(t *testing.T) {
 func TestTwoClientsSeeSameLog(t *testing.T) {
 	addr := startServer(t)
 	p, q := dial(t, addr), dial(t, addr)
-	produce(t, p, 1, "t", "hello")
-	if f := fetch(t, q, 1, "t", 0); len(f.Records) != 1 || string(f.Records[0].Value) != "hello" {
+	produceTo(t, p, 1, "t", 0, "hello")
+	if f := fetchFrom(t, q, 1, "t", 0, 0); len(f.Records) != 1 || string(f.Records[0].Value) != "hello" {
 		t.Fatalf("%+v", f)
 	}
 }
 
 func TestCorruptRequestGetsErrorNotCrash(t *testing.T) {
 	c := dial(t, startServer(t))
-	p := rpc(t, c, protocol.APIProduce, 1, []byte{0x00}) // far too short to be a ProduceRequest
+	p := rpc(t, c, protocol.APIProduce, 1, []byte{0x00})
 	r, _ := protocol.DecodeProduceResponse(p)
 	if r.Err != protocol.ErrCorruptRequest {
 		t.Fatalf("%+v", r)
 	}
-	// The connection must still work afterwards.
-	if r := produce(t, c, 2, "t", "ok"); r.Err != 0 {
+	if r := produceTo(t, c, 2, "t", 0, "ok"); r.Err != 0 {
 		t.Fatalf("%+v", r)
 	}
 }
@@ -145,7 +220,8 @@ func TestUnknownAPIClosesConnection(t *testing.T) {
 	}
 }
 
-func TestConcurrentProducers(t *testing.T) {
+// 8 producers x 200 sends spread across all 3 partitions. Each partition must end up gap-free.
+func TestConcurrentProducersAcrossPartitions(t *testing.T) {
 	addr := startServer(t)
 	const producers, per = 8, 200
 	var wg sync.WaitGroup
@@ -160,7 +236,8 @@ func TestConcurrentProducers(t *testing.T) {
 			}
 			defer c.Close()
 			for i := 0; i < per; i++ {
-				req := protocol.ProduceRequest{Topic: "t", Records: []protocol.Record{{Value: []byte(fmt.Sprintf("%d-%d", p, i))}}}
+				req := protocol.ProduceRequest{Topic: "t", Partition: int32((p + i) % 3),
+					Records: []protocol.Record{{Value: []byte(fmt.Sprintf("%d-%d", p, i))}}}
 				if err := protocol.WriteFrame(c, protocol.Frame{API: protocol.APIProduce, CorrID: uint32(i), Payload: req.Encode()}); err != nil {
 					t.Error(err)
 					return
@@ -175,18 +252,21 @@ func TestConcurrentProducers(t *testing.T) {
 	wg.Wait()
 
 	c := dial(t, addr)
-	f := fetch(t, c, 1, "t", 0)
-	if f.HighWatermark != producers*per || len(f.Records) != producers*per {
-		t.Fatalf("hw=%d n=%d, want %d", f.HighWatermark, len(f.Records), producers*per)
-	}
-	for i, r := range f.Records {
-		if r.Offset != uint64(i) {
-			t.Fatalf("offset gap at %d: got %d", i, r.Offset)
+	total := 0
+	for part := int32(0); part < 3; part++ {
+		f := fetchFrom(t, c, uint32(part), "t", part, 0)
+		for i, r := range f.Records {
+			if r.Offset != uint64(i) {
+				t.Fatalf("partition %d: offset gap at %d: got %d", part, i, r.Offset)
+			}
 		}
+		total += len(f.Records)
+	}
+	if total != producers*per {
+		t.Fatalf("total records %d, want %d", total, producers*per)
 	}
 }
 
-// Many clients creating DIFFERENT topics at once hammer the topic map. Run with -race.
 func TestConcurrentNewTopics(t *testing.T) {
 	addr := startServer(t)
 	var wg sync.WaitGroup
@@ -200,7 +280,8 @@ func TestConcurrentNewTopics(t *testing.T) {
 				return
 			}
 			defer c.Close()
-			req := protocol.ProduceRequest{Topic: fmt.Sprintf("topic-%d", i), Records: []protocol.Record{{Value: []byte("x")}}}
+			req := protocol.ProduceRequest{Topic: fmt.Sprintf("topic-%d", i), Partition: protocol.AutoPartition,
+				Records: []protocol.Record{{Value: []byte("x")}}}
 			if err := protocol.WriteFrame(c, protocol.Frame{API: protocol.APIProduce, CorrID: 1, Payload: req.Encode()}); err != nil {
 				t.Error(err)
 				return
