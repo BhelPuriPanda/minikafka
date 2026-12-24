@@ -43,7 +43,7 @@ func (l *memLog) read(offset uint64, maxBytes uint32) (recs []protocol.FetchedRe
 
 	hw = uint64(len(l.recs)) // BLANK 6: how many records exist (as uint64)
 
-	if offset >= hw { // BLANK 7: which comparison means "past the end"? (offset == hw is still fine: it just returns nothing)
+	if offset > hw { // offset == hw is caught up and valid, but offset > hw is past the end
 		return nil, hw, false
 	}
 
